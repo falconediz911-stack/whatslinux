@@ -1,0 +1,601 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""WhatsLinux: an unofficial Linux desktop app for WhatsApp Web.
+
+Not made, endorsed or supported by WhatsApp or Meta."""
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+VERSION = "1.1.0"
+APP = "whatslinux"
+HOME = "https://web.whatsapp.com/"
+HOST = "web.whatsapp.com"
+
+try:
+    from PyQt6 import QtCore, QtGui, QtNetwork, QtWidgets, QtWebEngineCore, QtWebEngineWidgets
+except ImportError:
+    try:
+        from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets, QtWebEngineCore, QtWebEngineWidgets
+    except ImportError as e:
+        sys.exit(f"WhatsLinux needs Qt WebEngine for Python ({e}).\n"
+                 "  Debian/Ubuntu: sudo apt install python3-pyqt6.qtwebengine\n"
+                 "  Fedora:        sudo dnf install python3-pyqt6-webengine\n"
+                 "  Arch:          sudo pacman -S python-pyqt6-webengine")
+
+Qt = QtCore.Qt
+QUrl = QtCore.QUrl
+Page = QtWebEngineCore.QWebEnginePage
+Profile = QtWebEngineCore.QWebEngineProfile
+Settings = QtWebEngineCore.QWebEngineSettings
+Download = QtWebEngineCore.QWebEngineDownloadRequest
+
+
+def to_web(link):
+    """Turns whatsapp:// and wa.me chat links into WhatsApp Web ones. None for anything else."""
+    try:
+        u = urlsplit(link)
+        q = parse_qs(u.query)
+    except ValueError:
+        return None
+    phone = q.get("phone", [""])[0]
+    host = (u.hostname or "").lower()
+    if u.scheme == "whatsapp":
+        if host != "send":
+            return HOME
+    elif u.scheme == "https" and host in ("wa.me", "www.wa.me"):
+        phone = u.path.strip("/")
+        if not re.fullmatch(r"\+?\d{5,20}", phone):
+            return None
+    elif u.scheme == "https" and host == "api.whatsapp.com" and u.path.rstrip("/") == "/send":
+        pass
+    elif u.scheme == "https" and host == HOST:
+        return link
+    else:
+        return None
+    args = {"phone": re.sub(r"\D", "", phone), "text": q.get("text", [""])[0]}
+    args = {k: v for k, v in args.items() if v}
+    return HOME + ("send?" + urlencode(args) if args else "")
+
+
+def is_home(url):
+    return url.scheme() == "https" and url.host() == HOST
+
+
+def open_outside(url):
+    if url.scheme() in ("http", "https", "mailto", "tel"):
+        QtGui.QDesktopServices.openUrl(url)
+
+
+def draw_icon(unread=0):
+    """A chat bubble with a terminal prompt, and a red badge when something is unread."""
+    icon = QtGui.QIcon()
+    for s in (22, 32, 48, 64, 128, 256):
+        pm = QtGui.QPixmap(s, s)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        p.scale(s / 64, s / 64)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor("#0f9d76"))
+        p.drawRoundedRect(QtCore.QRectF(4, 6, 56, 44), 13, 13)
+        p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(14, 46), QtCore.QPointF(14, 61), QtCore.QPointF(31, 48)]))
+        pen = QtGui.QPen(QtGui.QColor("white"), 5.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(18, 19), QtCore.QPointF(27, 28), QtCore.QPointF(18, 37)]))
+        p.drawLine(QtCore.QPointF(33, 37), QtCore.QPointF(46, 37))
+        if unread:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QtGui.QColor("#e5383b"))
+            p.drawEllipse(QtCore.QRectF(34, 0, 30, 30))
+            f = QtGui.QFont()
+            f.setBold(True)
+            f.setPixelSize(20 if unread < 10 else 15)
+            p.setFont(f)
+            p.setPen(QtGui.QColor("white"))
+            p.drawText(QtCore.QRectF(34, 0, 30, 30), Qt.AlignmentFlag.AlignCenter, str(unread) if unread < 100 else "99+")
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+def system_is_dark():
+    hints = QtGui.QGuiApplication.styleHints()
+    if hasattr(hints, "colorScheme") and hints.colorScheme() == Qt.ColorScheme.Dark:
+        return True
+    # Qt doesn't know every desktop's setting, so ask for the shared one too
+    if tool := shutil.which("gsettings"):
+        try:
+            o = subprocess.run([tool, "get", "org.gnome.desktop.interface", "color-scheme"], capture_output=True, text=True, timeout=2)
+            if "prefer-dark" in o.stdout:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return QtGui.QGuiApplication.palette().window().color().lightness() < 128
+
+
+def theme_script(dark):
+    """Answers the page's question "does this computer prefer dark?" with our choice."""
+    s = QtWebEngineCore.QWebEngineScript()
+    s.setName("theme")
+    s.setInjectionPoint(QtWebEngineCore.QWebEngineScript.InjectionPoint.DocumentCreation)
+    s.setWorldId(QtWebEngineCore.QWebEngineScript.ScriptWorldId.MainWorld)
+    s.setSourceCode("""(() => {
+  const real = window.matchMedia.bind(window), dark = %s;
+  window.matchMedia = q => {
+    const m = real(q), ask = /^\\s*\\(\\s*prefers-color-scheme\\s*:\\s*(dark|light)\\s*\\)\\s*$/.exec(q);
+    if (ask) Object.defineProperty(m, 'matches', {get: () => (ask[1] === 'dark') === dark});
+    return m;
+  };
+})();""" % ("true" if dark else "false"))
+    return s
+
+
+class WebPage(Page):
+    """Stays on WhatsApp Web; every other site opens in the normal browser."""
+
+    def acceptNavigationRequest(self, url, kind, main_frame):
+        if not main_frame or is_home(url) or url.scheme() in ("data", "about", "blob"):
+            return True
+        chat = to_web(url.toString())
+        if chat:
+            QtCore.QTimer.singleShot(0, lambda: self.setUrl(QUrl(chat)))
+        else:
+            open_outside(url)
+        return False
+
+
+def make_profile(parent, folder=None):
+    base = folder or QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.StandardLocation.AppLocalDataLocation)
+    cache = folder or QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.StandardLocation.CacheLocation)
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    os.chmod(base, 0o700)  # the login lives here
+    pr = Profile(APP, parent)
+    pr.setPersistentStoragePath(os.path.join(base, "web"))
+    pr.setCachePath(os.path.join(cache, "web-cache"))
+    pr.setPersistentCookiesPolicy(Profile.PersistentCookiesPolicy.ForcePersistentCookies)
+    # WhatsApp Web turns unknown browsers away. The engine is Chromium, so say just that.
+    pr.setHttpUserAgent(re.sub(r"QtWebEngine/\S+ ", "", pr.httpUserAgent()))
+    pr.setHttpAcceptLanguage(",".join(QtCore.QLocale.system().uiLanguages()[:4]) or "en")
+    return pr
+
+
+class Window(QtWidgets.QMainWindow):
+    def __init__(self, link=None):
+        super().__init__()
+        self.conf = QtCore.QSettings(APP, APP)
+        self.quitting = False
+        self.unread = 0
+        self.crashes = 0
+        self.failed = False
+        self.popups = []
+        self.pictures = tempfile.TemporaryDirectory(prefix=f"{APP}-", dir=os.environ.get("XDG_RUNTIME_DIR"), ignore_cleanup_errors=True)
+        self.setWindowTitle("WhatsLinux")
+        self.setMinimumSize(420, 480)
+        self.resize(1180, 780)
+        if (g := self.conf.value("geometry")) is not None:
+            self.restoreGeometry(g)
+
+        self.profile = make_profile(self)
+        self.profile.setNotificationPresenter(self.notify)
+        self.profile.downloadRequested.connect(self.download)
+        self.page = WebPage(self.profile, self)
+        st = self.page.settings()
+        for a in ("JavascriptCanAccessClipboard", "FullScreenSupportEnabled"):
+            st.setAttribute(getattr(Settings.WebAttribute, a), True)
+        st.setAttribute(Settings.WebAttribute.PlaybackRequiresUserGesture, False)
+        self.page.newWindowRequested.connect(lambda r: self.go(r.requestedUrl()))
+        self.page.titleChanged.connect(self.title)
+        self.page.loadFinished.connect(self.loaded)
+        self.page.renderProcessTerminated.connect(self.crashed)
+        self.page.fullScreenRequested.connect(self.fullscreen)
+        # notifications are on from the start, without WhatsApp having to ask
+        if hasattr(self.page, "permissionRequested"):   # Qt 6.8 and newer
+            self.page.permissionRequested.connect(self.permission)
+            self.profile.queryPermission(QUrl(HOME), QtWebEngineCore.QWebEnginePermission.PermissionType.Notifications).grant()
+        else:
+            self.page.setFeaturePermission(QUrl(HOME), Page.Feature.Notifications, Page.PermissionPolicy.PermissionGrantedByUser)
+            self.page.featurePermissionRequested.connect(self.permission_old)
+        self.view = QtWebEngineWidgets.QWebEngineView(self)
+        self.view.setPage(self.page)
+        self.view.setZoomFactor(float(self.conf.value("zoom", 1.0)))
+        self.setCentralWidget(self.view)
+
+        for keys, f in (("Ctrl+Q", self.quit), ("Ctrl+R", self.reload), ("F5", self.reload),
+                        ("Ctrl++", lambda: self.zoom(.1)), ("Ctrl+=", lambda: self.zoom(.1)),
+                        ("Ctrl+Shift+D", lambda: self.set_theme("light" if self.dark else "dark")),
+                        ("Ctrl+-", lambda: self.zoom(-.1)), ("Ctrl+0", lambda: self.zoom(None))):
+            QtGui.QShortcut(QtGui.QKeySequence(keys), self).activated.connect(f)
+
+        self.tray = QtWidgets.QSystemTrayIcon(draw_icon(), self)
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Show or hide", self.toggle)
+        menu.addAction("Reload", self.reload)
+        menu.addSeparator()
+        themes = menu.addMenu("Theme")
+        group = QtGui.QActionGroup(self)
+        self.theme_items = {}
+        for key, name in (("system", "Same as the system"), ("dark", "Dark"), ("light", "Light")):
+            item = themes.addAction(name)
+            item.setCheckable(True)
+            item.triggered.connect(lambda _=False, k=key: self.set_theme(k))
+            group.addAction(item)
+            self.theme_items[key] = item
+        notes = menu.addMenu("Notifications")
+        self.note_items = {}
+        for key, name in (("popups", "Show notifications"), ("preview", "Show the message text")):
+            item = notes.addAction(name)
+            item.setCheckable(True)
+            item.setChecked(self.conf.value(key, "true") in (True, "true"))
+            item.toggled.connect(lambda on, k=key: self.conf.setValue(k, "true" if on else "false"))
+            self.note_items[key] = item
+        notes.addSeparator()
+        notes.addAction("Send a test", lambda: self.popup("WhatsLinux", "Notifications work. Click me to open the app.", self.come_forward))
+        menu.addSeparator()
+        menu.addAction("Quit", self.quit)
+        self.tray.setContextMenu(menu)
+        self.tray.setToolTip("WhatsLinux")
+        self.tray.activated.connect(self.tray_clicked)
+        self.tray.show()
+        self.login_timer = QtCore.QTimer(self)
+        self.login_timer.timeout.connect(self.check_login)
+        self.set_theme(self.conf.value("theme", "system"), load=False)
+        if hasattr(hints := QtGui.QGuiApplication.styleHints(), "colorSchemeChanged"):
+            hints.colorSchemeChanged.connect(lambda *_: self.theme == "system" and self.set_theme("system"))
+        self.page.setUrl(QUrl(link or HOME))
+
+    # --- theme
+    def set_theme(self, theme, load=True):
+        self.theme = theme if theme in self.theme_items else "system"
+        self.conf.setValue("theme", self.theme)
+        self.theme_items[self.theme].setChecked(True)
+        was = getattr(self, "dark", None)
+        self.dark = system_is_dark() if self.theme == "system" else self.theme == "dark"
+        self.page.setBackgroundColor(QtGui.QColor("#161717" if self.dark else "#ffffff"))
+        if was == self.dark:
+            return
+        scripts = self.page.scripts()
+        for old in scripts.find("theme"):
+            scripts.remove(old)
+        scripts.insert(theme_script(self.dark))
+        if load:
+            self.reload()
+
+    def check_login(self):
+        """WhatsApp's login screen has no dark version, so the engine darkens it. The chats have their own."""
+        self.page.runJavaScript("document.querySelector('#pane-side,#side')?'chats':"
+                                "[...document.querySelectorAll('canvas')].some(c=>c.width>100)?'login':''", self.login_seen)
+
+    def login_seen(self, where):
+        if hasattr(Settings.WebAttribute, "ForceDarkMode"):   # Qt 6.7 and newer
+            self.page.settings().setAttribute(Settings.WebAttribute.ForceDarkMode, self.dark and where == "login")
+        if where == "chats":
+            self.login_timer.stop()
+
+    # --- window
+    def come_forward(self):
+        """Shows the window after a click on a notification, on the desktop it is on."""
+        self.show_up()
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and (tool := shutil.which("hyprctl")):
+            QtCore.QTimer.singleShot(200, lambda: self.hypr_focus(tool))
+
+    def hypr_focus(self, tool):
+        # Hyprland doesn't let apps take the focus unless it is told to; 0.55 and newer speak Lua
+        for how in (f'hl.dsp.focus({{ window = "pid:{os.getpid()}" }})', f"focuswindow pid:{os.getpid()}"):
+            try:
+                if subprocess.run([tool, "dispatch", *([how] if "(" in how else how.split())], capture_output=True, text=True, timeout=2).stdout.strip() == "ok":
+                    return
+            except (OSError, subprocess.TimeoutExpired):
+                return
+
+    def show_up(self):
+        self.show()
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+
+    def toggle(self):
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.show_up()
+
+    def tray_clicked(self, why):
+        if why == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
+            self.toggle()
+
+    def quit(self):
+        self.quitting = True
+        self.close()
+        QtWidgets.QApplication.quit()
+
+    def closeEvent(self, e):
+        self.conf.setValue("geometry", self.saveGeometry())
+        # without a tray there would be no way back to a hidden window
+        if not self.quitting and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            e.ignore()
+            self.hide()
+            return
+        e.accept()
+        QtWidgets.QApplication.quit()
+
+    def fullscreen(self, r):
+        r.accept()
+        self.showFullScreen() if r.toggleOn() else self.showNormal()
+
+    def zoom(self, step):
+        z = 1.0 if step is None else min(3.0, max(.5, self.view.zoomFactor() + step))
+        self.view.setZoomFactor(z)
+        self.conf.setValue("zoom", z)
+
+    # --- page
+    def go(self, url):
+        chat = to_web(url.toString())
+        if chat:
+            self.page.setUrl(QUrl(chat))
+        else:
+            open_outside(url)
+
+    def reload(self):
+        self.page.setUrl(QUrl(HOME)) if self.failed else self.page.triggerAction(Page.WebAction.Reload)
+
+    def title(self, t):
+        m = re.match(r"\((\d+)\)", t)
+        n = int(m[1]) if m else 0
+        self.setWindowTitle(f"({n}) WhatsLinux" if n else "WhatsLinux")
+        if n != self.unread:
+            self.unread = n
+            self.tray.setIcon(draw_icon(n))
+            self.tray.setToolTip(f"WhatsLinux: {n} unread" if n else "WhatsLinux")
+
+    def loaded(self, ok):
+        if ok:
+            self.failed = self.page.url().scheme() == "data"
+            self.login_timer.start(700)
+        elif not self.failed:
+            self.failed = True
+            self.page.setHtml("<body style='font:18px sans-serif;text-align:center;padding-top:20vh;background:#101a17;color:#dfe9e5'>"
+                              "<h2>Can't reach WhatsApp</h2><p>Check your internet. Trying again every 10 seconds.</p>")
+            QtCore.QTimer.singleShot(10000, self.retry)
+
+    def retry(self):
+        if self.failed:
+            self.failed = False
+            self.page.setUrl(QUrl(HOME))
+
+    def crashed(self, status, code):
+        if status == Page.RenderProcessTerminationStatus.NormalTerminationStatus:
+            return
+        self.crashes += 1
+        print(f"{APP}: the page crashed (code {code})", file=sys.stderr)
+        if self.crashes <= 3:
+            QtCore.QTimer.singleShot(1000, self.reload)
+
+    # --- permissions: only WhatsApp itself, and microphone and camera only after a yes
+    def allowed(self, origin, kind):
+        if not is_home(origin):
+            return False
+        if "Notifications" in kind or "Clipboard" in kind:
+            return True
+        what = {"MediaAudioCapture": "microphone", "MediaVideoCapture": "camera",
+                "MediaAudioVideoCapture": "microphone and camera"}.get(kind)
+        if not what:
+            return False
+        B = QtWidgets.QMessageBox.StandardButton
+        return QtWidgets.QMessageBox.question(self, "WhatsLinux", f"Let WhatsApp use your {what}?", B.Yes | B.No) == B.Yes
+
+    def permission(self, p):
+        p.grant() if self.allowed(p.origin(), p.permissionType().name) else p.deny()
+
+    def permission_old(self, origin, feature):
+        P = Page.PermissionPolicy
+        self.page.setFeaturePermission(origin, feature, P.PermissionGrantedByUser if self.allowed(origin, feature.name) else P.PermissionDeniedByUser)
+
+    # --- notifications and downloads
+    def popup(self, title, text, clicked, tag="", picture=None, button="Open"):
+        """A desktop notification. A newer one with the same tag (the same chat) takes the old one's place."""
+        tool = shutil.which("notify-send")
+        if not tool:
+            if self.tray.supportsMessages():
+                self.tray.showMessage(title, text, draw_icon(), 6000)
+            return None
+        args = ["-p", "-a", "WhatsLinux", "-i", APP, "-c", "im.received", "-h", f"string:desktop-entry:{APP}",
+                "-A", "default=Open", "-A", f"open={button}"]
+        old = next((o for o in self.popups if tag and o["tag"] == tag), None)
+        if old:
+            if old["id"]:
+                args += ["-r", old["id"]]
+            self.forget(old)
+        while len(self.popups) >= 30:
+            self.forget(self.popups[0])
+        pr = QtCore.QProcess(self)
+        me = {"tag": tag, "id": "", "process": pr, "file": ""}
+        if picture is not None and not picture.isNull():
+            me["file"] = os.path.join(self.pictures.name, f"{id(pr)}.png")
+            if picture.save(me["file"]):
+                args += ["-h", f"string:image-path:{me['file']}"]
+
+        def read():
+            for line in bytes(pr.readAllStandardOutput()).decode(errors="replace").split():
+                if line.isdigit() and not me["id"]:
+                    me["id"] = line
+                elif line in ("default", "open") and me in self.popups:
+                    clicked()
+
+        def done(*_):
+            read()
+            self.forget(me)
+        pr.readyReadStandardOutput.connect(read)
+        pr.finished.connect(done)
+        self.popups.append(me)
+        pr.start(tool, [*args, "--", title or "WhatsApp", html.escape(text, quote=False)])
+        return me
+
+    def forget(self, me):
+        """Stops listening to a notification. It stays on the screen."""
+        if me not in self.popups:
+            return
+        self.popups.remove(me)
+        me["process"].blockSignals(True)
+        if me["process"].state() != QtCore.QProcess.ProcessState.NotRunning:
+            me["process"].kill()
+            me["process"].waitForFinished(500)
+        me["process"].deleteLater()
+        if me["file"] and os.path.exists(me["file"]):
+            os.unlink(me["file"])
+
+    def take_back(self, me):
+        """The message was read, here or on the phone: its notification goes away."""
+        if me in self.popups and me["id"] and (tool := shutil.which("gdbus")):
+            QtCore.QProcess.startDetached(tool, ["call", "--session", "--dest", "org.freedesktop.Notifications",
+                                                 "--object-path", "/org/freedesktop/Notifications",
+                                                 "--method", "org.freedesktop.Notifications.CloseNotification", me["id"]])
+
+    def notify(self, n):
+        n.show()
+        if not self.note_items["popups"].isChecked():
+            return
+
+        def clicked():
+            self.come_forward()
+            n.click()
+        text = n.message() if self.note_items["preview"].isChecked() else "New message"
+        me = self.popup(n.title(), text, clicked, n.tag(), n.icon(), "Open chat")
+        if me:
+            n.closed.connect(lambda: self.take_back(me))
+
+    def download(self, d):
+        d.setDownloadDirectory(QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.StandardLocation.DownloadLocation))
+        name, ext = os.path.splitext(d.downloadFileName())
+        i = 1
+        while os.path.exists(os.path.join(d.downloadDirectory(), d.downloadFileName())):
+            d.setDownloadFileName(f"{name} ({i}){ext}")
+            i += 1
+
+        def changed(state):
+            if state == Download.DownloadState.DownloadCompleted:
+                self.popup("Download finished", d.downloadFileName(), lambda: open_folder(d.downloadDirectory()), button="Open folder")
+            elif state == Download.DownloadState.DownloadInterrupted:
+                self.popup("Download failed", f"{d.downloadFileName()}: {d.interruptReasonString()}", self.come_forward)
+        d.stateChanged.connect(changed)
+        d.accept()
+
+
+def open_folder(path):
+    QtGui.QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+
+def self_test(app):
+    """Loads WhatsApp Web in a throwaway profile and checks that the login screen appears."""
+    with tempfile.TemporaryDirectory(prefix=APP, ignore_cleanup_errors=True) as tmp:
+        profile = make_profile(None, tmp)
+        page = WebPage(profile, None)
+        view = QtWebEngineWidgets.QWebEngineView()
+        view.setPage(page)
+        view.resize(1100, 750)
+        view.show()
+        res = {"ok": False}
+        tries = [0]
+        js = ("JSON.stringify({title:document.title,login_code:[...document.querySelectorAll('canvas')].some(c=>c.width>100),"
+              "text:document.body?document.body.innerText.slice(0,160):''})")
+
+        def got(r):
+            res.update(json.loads(r or "{}"))
+            res["ok"] = bool(res.get("login_code"))
+            if res["ok"] or tries[0] >= 40:
+                if shot := os.environ.get("WHATSLINUX_SHOT"):
+                    view.grab().save(shot)
+                app.quit()
+
+        def look():
+            tries[0] += 1
+            page.runJavaScript(js, got)
+        timer = QtCore.QTimer()
+        timer.timeout.connect(look)
+        timer.start(1000)
+        QtCore.QTimer.singleShot(50000, app.quit)
+        page.setUrl(QUrl(HOME))
+        app.exec()
+        timer.stop()
+        view.deleteLater()
+        page.deleteLater()
+        app.processEvents()
+        res.update(qt=QtCore.qVersion(), chromium=QtWebEngineCore.qWebEngineChromiumVersion(), binding=QtCore.__name__.split(".")[0])
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["ok"] else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog=APP, description="Unofficial Linux desktop app for WhatsApp Web")
+    ap.add_argument("link", nargs="?", help="a whatsapp:// or https://wa.me/ link to open")
+    ap.add_argument("--hidden", action="store_true", help="start in the tray")
+    ap.add_argument("--self-test", action="store_true", help="check that WhatsApp Web loads, then quit")
+    ap.add_argument("--version", action="version", version=f"{APP} {VERSION}")
+    a = ap.parse_args()
+    link = to_web(a.link) if a.link else None
+    if a.link and not link:
+        ap.error("that is not a WhatsApp link")
+
+    app = QtWidgets.QApplication(sys.argv[:1])
+    app.setApplicationName(APP)
+    app.setApplicationDisplayName("WhatsLinux")
+    app.setApplicationVersion(VERSION)
+    app.setDesktopFileName(APP)
+    app.setWindowIcon(draw_icon())
+    if a.self_test:
+        return self_test(app)
+    app.setQuitOnLastWindowClosed(False)
+
+    # one window per user: a second start hands its link to the first
+    name = f"{APP}-{os.getuid()}"
+    s = QtNetwork.QLocalSocket()
+    s.connectToServer(name)
+    if s.waitForConnected(500):
+        s.write((link or "show").encode())
+        s.waitForBytesWritten(1000)
+        s.disconnectFromServer()
+        return 0
+    QtNetwork.QLocalServer.removeServer(name)
+    server = QtNetwork.QLocalServer()
+    server.setSocketOptions(QtNetwork.QLocalServer.SocketOption.UserAccessOption)
+    server.listen(name)
+    w = Window(link)
+
+    def incoming():
+        c = server.nextPendingConnection()
+
+        def read():
+            chat = to_web(bytes(c.readAll()).decode(errors="replace"))
+            if chat:
+                w.page.setUrl(QUrl(chat))
+            w.show_up()
+        c.readyRead.connect(read)
+        c.disconnected.connect(c.deleteLater)
+        if c.bytesAvailable():
+            read()
+    server.newConnection.connect(incoming)
+    if not (a.hidden and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable()):
+        w.show()
+    code = app.exec()
+    for p in list(w.popups):
+        w.forget(p)
+    w.pictures.cleanup()
+    # the page has to go before its profile
+    w.view.deleteLater()
+    w.page.deleteLater()
+    app.processEvents()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

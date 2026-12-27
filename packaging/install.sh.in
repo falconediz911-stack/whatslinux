@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# WhatsLinux @VERSION@ installer. Unofficial: not made or supported by WhatsApp or Meta.
+#   ./install.sh              install for you, in ~/.local
+#   ./install.sh --system     install for everyone, in /usr/local (asks for sudo)
+#   ./install.sh --uninstall  remove it again (add --system if you installed it that way)
+set -euo pipefail
+
+prefix="$HOME/.local"; remove=0; as_root=()
+for a in "$@"; do
+  case "$a" in
+    --system) prefix=/usr/local ;;
+    --uninstall) remove=1 ;;
+    -h|--help) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    *) echo "Unknown option: $a (try --help)" >&2; exit 2 ;;
+  esac
+done
+sudo_cmd=(); [[ $EUID -eq 0 ]] || sudo_cmd=(sudo)
+[[ $prefix == /usr/local ]] && as_root=("${sudo_cmd[@]}")
+
+bin="$prefix/bin/whatslinux"
+desktop="$prefix/share/applications/whatslinux.desktop"
+icon="$prefix/share/icons/hicolor/scalable/apps/whatslinux.svg"
+
+refresh() {
+  if command -v update-desktop-database >/dev/null; then "${as_root[@]}" update-desktop-database -q "$prefix/share/applications" || true; fi
+  if [[ -f $prefix/share/icons/hicolor/index.theme ]] && command -v gtk-update-icon-cache >/dev/null; then "${as_root[@]}" gtk-update-icon-cache -qf "$prefix/share/icons/hicolor" || true; fi
+}
+
+if (( remove )); then
+  "${as_root[@]}" rm -f -- "$bin" "$desktop" "$icon"
+  refresh
+  echo "WhatsLinux is removed. Your login is still in ~/.local/share/whatslinux; delete that folder to forget it."
+  exit 0
+fi
+
+has_engine() {
+  /usr/bin/python3 -c 'import PyQt6.QtWebEngineWidgets' 2>/dev/null || /usr/bin/python3 -c 'import PySide6.QtWebEngineWidgets' 2>/dev/null
+}
+if ! has_engine; then
+  echo "Installing Qt WebEngine for Python..."
+  if command -v apt-get >/dev/null; then
+    "${sudo_cmd[@]}" apt-get update
+    "${sudo_cmd[@]}" apt-get install -y python3 python3-pyqt6 python3-pyqt6.qtwebengine libnotify-bin
+  elif command -v dnf >/dev/null; then
+    "${sudo_cmd[@]}" dnf install -y python3 python3-pyqt6-webengine libnotify
+  elif command -v pacman >/dev/null; then
+    "${sudo_cmd[@]}" pacman -S --needed python python-pyqt6-webengine libnotify
+  elif command -v zypper >/dev/null; then
+    "${sudo_cmd[@]}" zypper install -y python3 python3-PyQt6-WebEngine libnotify-tools
+  else
+    echo "I don't know this distro's package manager. Install PyQt6 WebEngine for Python, then run me again." >&2
+    exit 1
+  fi
+  has_engine || { echo "Qt WebEngine for Python still doesn't load, so nothing was installed." >&2; exit 1; }
+fi
+
+tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT
+cat > "$tmp/app" <<'WHATSLINUX_APP_END'
+@APP@
+WHATSLINUX_APP_END
+cat > "$tmp/desktop" <<'WHATSLINUX_DESKTOP_END'
+@DESKTOP@
+WHATSLINUX_DESKTOP_END
+cat > "$tmp/icon" <<'WHATSLINUX_ICON_END'
+@ICON@
+WHATSLINUX_ICON_END
+# the full path, so the menu entry works even when ~/.local/bin is not in PATH
+sed -i "s|^Exec=whatslinux|Exec=\"$bin\"|" "$tmp/desktop"
+
+"${as_root[@]}" install -Dm755 "$tmp/app" "$bin"
+"${as_root[@]}" install -Dm644 "$tmp/desktop" "$desktop"
+"${as_root[@]}" install -Dm644 "$tmp/icon" "$icon"
+refresh
+echo "Done. Open WhatsLinux from your app menu, or run: $bin"

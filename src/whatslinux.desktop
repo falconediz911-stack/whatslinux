@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=WhatsLinux
+GenericName=WhatsApp client
+Comment=Unofficial desktop app for WhatsApp Web
+Exec=whatslinux %u
+Icon=whatslinux
+Terminal=false
+Categories=Network;InstantMessaging;
+Keywords=whatsapp;chat;message;
+MimeType=x-scheme-handler/whatsapp;
+StartupWMClass=whatslinux
+StartupNotify=true

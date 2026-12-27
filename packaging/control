@@ -1,0 +1,12 @@
+Package: whatslinux
+Version: @VERSION@-1
+Architecture: all
+Maintainer: WhatsLinux contributors <whatslinux@localhost>
+Section: net
+Priority: optional
+Installed-Size: @SIZE@
+Depends: python3 (>= 3.9), python3-pyqt6, python3-pyqt6.qtwebengine
+Recommends: libnotify-bin, libglib2.0-bin, qt6-wayland
+Description: Unofficial desktop app for WhatsApp Web
+ Opens WhatsApp Web in its own window, with a tray icon, notifications,
+ downloads and whatsapp:// links. Not made or supported by WhatsApp or Meta.
